@@ -1,0 +1,87 @@
+service: zenn-trend-notifier
+
+frameworkVersion: '4'
+
+provider:
+  name: aws
+  runtime: ruby3.3
+  region: ap-northeast-1
+  stage: ${opt:stage, 'dev'}
+
+  environment:
+    CONFIG_PARAM_NAME: /zenn-trend/${self:provider.stage}/config
+    SLACK_WEBHOOK_PARAM_NAME: /zenn-trend/${self:provider.stage}/slack-webhook-url
+    ARTICLE_TABLE_NAME: zenn_trend_articles_${self:provider.stage}
+
+  iam:
+    role:
+      statements:
+        # SSM Parameter Store: /zenn-trend/{stage}/* のみ取得を許可
+        - Effect: Allow
+          Action:
+            - ssm:GetParameter
+          Resource:
+            - arn:aws:ssm:${self:provider.region}:${aws:accountId}:parameter/zenn-trend/${self:provider.stage}/*
+
+        # DynamoDB: zenn_trend_articles_{stage} に対する R/W 権限
+        - Effect: Allow
+          Action:
+            - dynamodb:GetItem
+            - dynamodb:BatchGetItem
+            - dynamodb:PutItem
+            - dynamodb:BatchWriteItem
+          Resource:
+            - arn:aws:dynamodb:${self:provider.region}:${aws:accountId}:table/zenn_trend_articles_${self:provider.stage}
+
+functions:
+  zennTrendNotifier:
+    handler: src/handler.main
+    timeout: 30
+    memorySize: 256
+    logRetentionInDays: 30
+
+resources:
+  Conditions:
+    IsProd:
+      Fn::Equals:
+        - ${self:provider.stage}
+        - prod
+
+  Resources:
+    ZennTrendArticlesTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: zenn_trend_articles_${self:provider.stage}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: article_id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: article_id
+            KeyType: HASH
+
+    ZennTrendNotifierSchedule:
+      Type: AWS::Events::Rule
+      Condition: IsProd
+      Properties:
+        ScheduleExpression: cron(0 0,3,9 * * ? *)
+        State: ENABLED
+        Targets:
+          - Arn:
+              Fn::GetAtt:
+                - ZennTrendNotifierLambdaFunction
+                - Arn
+            Id: ZennTrendNotifierTarget
+
+    ZennTrendNotifierPermissionForEvents:
+      Type: AWS::Lambda::Permission
+      Condition: IsProd
+      Properties:
+        FunctionName:
+          Ref: ZennTrendNotifierLambdaFunction
+        Action: lambda:InvokeFunction
+        Principal: events.amazonaws.com
+        SourceArn:
+          Fn::GetAtt:
+            - ZennTrendNotifierSchedule
+            - Arn
